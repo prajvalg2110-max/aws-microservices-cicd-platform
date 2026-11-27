@@ -1,0 +1,127 @@
+
+pipeline {
+    agent any
+
+    tools {
+        nodejs 'nodejs-20'
+    }
+
+    environment {
+        AWS_REGION = 'ap-south-1'
+        ECS_CLUSTER = 'two-services-demo-cluster'
+
+        ECR_EMPLOYEE = 'employee-service'
+        ECR_CUSTOMER = 'customer-service'
+
+        EMPLOYEE_SERVICE = 'two-services-demo-service-1'
+        CUSTOMER_SERVICE = 'two-services-demo-service-2'
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                git branch: 'main',
+                    url: 'https://github.com/cam-spec/aws-microservices-cicd-platform.git'
+            }
+        }
+
+        stage('Install Dependencies') {
+            steps {
+                sh '''
+                    cd services/employee-service
+                    npm install
+
+                    cd ../customer-service
+                    npm install
+                '''
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                script {
+                    def scannerHome = tool 'SonarScanner'
+
+                    withSonarQubeEnv('SonarQube-Server') {
+                        sh """
+                            ${scannerHome}/bin/sonar-scanner \
+                            -Dsonar.projectKey=microservices-platform \
+                            -Dsonar.projectName=Microservices-Platform \
+                            -Dsonar.sources=services/employee-service,services/customer-service \
+                            -Dsonar.exclusions=**/node_modules/**,**/package-lock.json
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Build Docker Images') {
+            steps {
+                sh '''
+                    docker build -t employee-service:${BUILD_NUMBER} \
+                    -f services/employee-service/Dockerfile \
+                    services/employee-service
+
+                    docker build -t customer-service:${BUILD_NUMBER} \
+                    -f services/customer-service/Dockerfile \
+                    services/customer-service
+                '''
+            }
+        }
+
+        stage('Push to ECR') {
+            steps {
+                sh '''
+                    ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+                    ECR="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+                    aws ecr get-login-password --region "$AWS_REGION" | \
+                    docker login --username AWS --password-stdin "$ECR"
+
+                    docker tag employee-service:${BUILD_NUMBER} \
+                    "$ECR/${ECR_EMPLOYEE}:${BUILD_NUMBER}"
+
+                    docker push "$ECR/${ECR_EMPLOYEE}:${BUILD_NUMBER}"
+
+                    docker tag customer-service:${BUILD_NUMBER} \
+                    "$ECR/${ECR_CUSTOMER}:${BUILD_NUMBER}"
+
+                    docker push "$ECR/${ECR_CUSTOMER}:${BUILD_NUMBER}"
+                '''
+            }
+        }
+
+        stage('Deploy to ECS') {
+            steps {
+                sh '''
+                    ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+                    ECR="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+                    aws ecs update-service \
+                      --cluster "$ECS_CLUSTER" \
+                      --service "$EMPLOYEE_SERVICE" \
+                      --force-new-deployment \
+                      --region "$AWS_REGION"
+
+                    aws ecs update-service \
+                      --cluster "$ECS_CLUSTER" \
+                      --service "$CUSTOMER_SERVICE" \
+                      --force-new-deployment \
+                      --region "$AWS_REGION"
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Both ECS services deployment triggered successfully!'
+        }
+
+        failure {
+            echo 'Pipeline failed. Check console output.'
+        }
+    }
+}
